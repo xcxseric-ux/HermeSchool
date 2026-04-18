@@ -114,7 +114,7 @@ class GatewayRunner:
         self.adapters: Dict[Platform, BasePlatformAdapter] = {}
         self.session_store = SessionStore(...)
         self.delivery_router = DeliveryRouter(self.config)
-        # Agent 缓存（避免每条消息重建 AIAgent，支持 Prompt Caching）
+        # Agent 缓存（维持 Prompt Caching 状态，避免每条消息重建 AIAgent 导致缓存失效）
         self._agent_cache: Dict[str, tuple] = {}
         # 运行中的 Agent 实例（用于中断支持）
         self._running_agents: Dict[str, Any] = {}
@@ -168,7 +168,7 @@ Agent 层是 Hermes Agent 的引擎，核心类是 `AIAgent`。
 
 **AIAgent 类（第 492 行）**
 
-`AIAgent` 是一个重量级的类，其 `__init__` 方法从第 516 行延伸到第 1199 行，完成了以下初始化工作：
+`AIAgent` 是一个重量级的类，其 `__init__` 方法从第 516 行起约 800 行，完成了以下初始化工作：
 
 | 初始化阶段 | 代码位置 | 说明 |
 |-----------|---------|------|
@@ -586,7 +586,7 @@ self._agent_cache_lock = _threading.Lock()
 
 2. Gateway 的配置桥接机制（`gateway/run.py` 第 89-207 行）为什么不直接让代码读取 `config.yaml`，而是桥接到环境变量？这种设计的优势和劣势是什么？
 
-3. `AIAgent.__init__` 超过 680 行（516-1199），这种"上帝构造函数"的设计有哪些潜在问题？如果要重构，你会如何拆分？
+3. `AIAgent.__init__` 约 800 行，这种"上帝构造函数"的设计有哪些潜在问题？如果要重构，你会如何拆分？
 
 4. 当 `IterationBudget` 耗尽时，Agent 不会硬中断，而是给模型"最后一次机会"。这种设计的考量是什么？在什么场景下可能导致问题？
 

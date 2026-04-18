@@ -401,6 +401,8 @@ if self._previous_summary:
 
 `_previous_summary` 存储了上一次压缩的摘要，每次压缩时合并新信息并保留旧信息。这是 v2 相对于 v1 的另一个重要改进——v1 每次压缩都从头开始，随着对话越来越长，旧信息逐渐丢失。
 
+Step 5 还包含**工具配对清理（Tool Pair Sanitization）**——在摘要替换中间区域后，调用 `_sanitize_tool_pairs()` 清理可能产生的孤立工具调用/结果配对。详见第 2.5 节。
+
 ### 2.4 SUMMARY_PREFIX 与上下文隔离
 
 压缩后的摘要被包裹在 `SUMMARY_PREFIX` 中：

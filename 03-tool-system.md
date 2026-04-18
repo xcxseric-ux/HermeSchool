@@ -423,7 +423,7 @@ def dispatch(self, name, args, **kwargs) -> str:
 
 ### 4.4 并行执行
 
-当模型在单次响应中返回多个 tool_calls 时，`_should_parallelize_tool_batch()`（`run_agent.py` 第 267 行）判断是否可以并行执行：
+当模型在单次响应中返回多个 tool_calls 时，`_should_parallelize_tool_batch()`（`run_agent.py` 第 267 行）判断是否可以并行执行。实际的并行调度逻辑也在此函数中完成，而 `handle_function_call()`（`model_tools.py`）仅负责单个工具的路由与执行：
 
 **并行安全工具白名单**（第 219-231 行）：
 

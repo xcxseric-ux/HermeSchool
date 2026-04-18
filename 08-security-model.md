@@ -36,7 +36,9 @@ DANGEROUS_PATTERNS = [
 |------|---------|------|
 | 文件删除 | `rm -r`, `find -delete` | 递归删除、根路径删除 |
 | 权限变更 | `chmod 777`, `chown root -R` | 世界可写、递归属主变更 |
-| 系统破坏 | `mkfs`, `dd`, `fork bomb` | 格式化、磁盘复制、fork 炸弹 |
+| 系统破坏 | `mkfs`, `dd` | 格式化、磁盘复制 |
+| Fork 炸弹检测 | `:(){ :\|:& };:` | 经典 Bash fork bomb，可致系统瘫痪 |
+| SQL 危险 | `DROP TABLE`, `DELETE without WHERE` | 不可逆数据库操作 |
 | SQL 危险 | `DROP TABLE`, `DELETE without WHERE` | 不可逆数据库操作 |
 | 远程执行 | `curl | sh`, `wget | bash` | 管道远程内容到 shell |
 | 自我终止 | `pkill hermes`, `kill $(pgrep hermes)` | Agent 终止自身进程 |
@@ -120,7 +122,15 @@ def _normalize_command_for_detection(command: str) -> str:
 | always | `a` | 永久允许相同模式 | config.yaml 的 `command_allowlist` |
 | deny | `D`（默认） | 拒绝执行 | 不持久化 |
 
-会话状态管理使用线程安全的全局字典：
+会话状态管理使用线程安全的全局字典。在 Gateway 模式下，审批系统通过 `ContextVar` 实现会话隔离——每个请求处理线程绑定自己的 session_key，确保多会话并发时状态互不干扰：
+
+```python
+_approval_session_key: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "approval_session_key", default="",
+)
+```
+
+全局审批状态字典：
 
 ```python
 _lock = threading.Lock()
