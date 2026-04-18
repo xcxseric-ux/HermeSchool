@@ -453,3 +453,97 @@ flowchart TD
 | `ContextCompressor` | `agent/context_compressor.py` | 上下文压缩引擎，有损摘要压缩 |
 | `SessionStore` | `gateway/run.py` (同文件) | 会话持久化存储与恢复 |
 | `delegate_task` | `tools/delegate_tool.py` | 子 Agent 委派工具，支持并行任务 |
+
+---
+
+## 9. 配置优先级决策图
+
+配置系统在运行时需要逐级解析配置项。以下流程图展示了单个配置值
+（如 `model`）的完整决策链：从最高优先级的 CLI 参数逐级回退到代码默认值。
+
+```mermaid
+flowchart TD
+    Start(["需要解析配置项<br/>如: model, provider, timeout"]) --> CLI{"CLI 参数<br/>--model / --provider<br/>已提供?"}
+    CLI -->|"是"| UseCLI["使用 CLI 参数值<br/>（最高优先级）"]
+    CLI -->|"否"| ENV{"环境变量<br/>HERMES_MODEL 等<br/>已设置?"}
+    ENV -->|"是"| UseENV["使用环境变量值"]
+    ENV -->|"否"| YAML{"config.yaml 中<br/>该配置项存在?"}
+    YAML -->|"是"| UseYAML["使用 config.yaml 值"]
+    YAML -->|"否"| DotEnv{".env 文件中<br/>包含该 key?"}
+    DotEnv -->|"是"| UseDotEnv["使用 .env 文件值<br/>（通常为密钥）"]
+    DotEnv -->|"否"| Default["使用代码默认值<br/>（硬编码 fallback）"]
+
+    UseCLI --> Done(["配置解析完成"])
+    UseENV --> Done
+    UseYAML --> Done
+    UseDotEnv --> Done
+    Default --> Done
+
+    style CLI fill:#fce4ec
+    style ENV fill:#fff3e0
+    style YAML fill:#e8f5e9
+    style DotEnv fill:#e3f2fd
+    style Default fill:#f5f5f5
+```
+
+**优先级示例：**
+
+| 配置项 | CLI | 环境变量 | config.yaml | .env | 默认值 | 最终值 |
+|--------|-----|---------|-------------|------|--------|--------|
+| model | `--model gpt-4o` | — | `model: claude-3` | — | `gpt-3.5-turbo` | `gpt-4o` |
+| provider | — | `HERMES_PROVIDER=openrouter` | `provider: openai` | — | `openai` | `openrouter` |
+| api_key | — | — | — | `OPENAI_API_KEY=sk-...` | — | `sk-...` |
+| timeout | — | — | — | — | `600` | `600` |
+
+---
+
+## 10. 上下文压缩流程图
+
+上下文压缩在每次 LLM 调用前触发检查。当对话 token 数接近上下文窗口阈值时，
+ContextCompressor 执行五步有损压缩算法，确保对话可以持续进行而不会溢出。
+
+```mermaid
+flowchart TD
+    Trigger(["每次 LLM 调用前<br/>should_compress() == True"]) --> S1
+
+    subgraph 压缩五步算法
+        S1["步骤 1: 修剪旧工具输出<br/>_prune_old_tool_results()"]
+        S1 --> S1Note["将 >200 字符的旧 tool result<br/>替换为 [Tool output truncated]"]
+        S1Note --> S2
+
+        S2["步骤 2: 保护头部消息<br/>protect_first_n 条<br/>（system prompt + 首轮对话）"]
+        S2 --> S3
+
+        S3["步骤 3: 保护尾部消息<br/>_find_tail_cut_by_tokens()"]
+        S3 --> S3Note["按 token 预算反向计算边界<br/>最少保护 3 条消息<br/>避免切割 tool_call/result 组"]
+        S3Note --> S4
+
+        S4["步骤 4: 生成结构化摘要<br/>_generate_summary()"]
+        S4 --> HasOld{"存在旧摘要?"}
+        HasOld -->|"是"| Update["迭代更新: 保留已有信息<br/>+ 合并新进展"]
+        HasOld -->|"否"| Fresh["首次压缩: 从零生成"]
+        Update --> LLMCall["调用辅助 LLM 生成摘要<br/>模板: Goal / Progress / Decisions / Files"]
+        Fresh --> LLMCall
+        LLMCall --> S5
+
+        S5["步骤 5: 组装压缩结果<br/>head + summary + tail"]
+        S5 --> Fix["修复孤立 tool_call/result 对<br/>_sanitize_tool_pairs()"]
+    end
+
+    Fix --> Done(["返回压缩后的消息列表<br/>继续 LLM 调用"])
+
+    style S1 fill:#fff3e0
+    style S2 fill:#e8f5e9
+    style S3 fill:#e8f5e9
+    style S4 fill:#e3f2fd
+    style S5 fill:#f3e5f5
+```
+
+**压缩前后对比示意：**
+
+| 指标 | 压缩前 | 压缩后 |
+|------|--------|--------|
+| 消息条数 | 120 条 | ~25 条 |
+| Token 数 | ~95,000 | ~35,000 |
+| 信息保留 | 全量 | 结构化摘要 + 最近对话 |
+| 损失内容 | 无 | 旧工具输出细节、中间推理过程 |

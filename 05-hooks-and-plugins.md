@@ -558,6 +558,88 @@ MCP Server 作为独立进程运行，通过 JSON-RPC 协议与 Agent 通信。
 
 ---
 
+## 调试指南
+
+本节列出 Hook 与插件系统中最常见的问题及排查方法。
+
+### Hook 未加载
+
+**症状**：Hook 目录存在但 Handler 未被触发，`emit()` 日志中看不到对应事件处理记录。
+
+**排查步骤**：
+
+```bash
+# 检查 Hook 目录结构是否完整
+ls -la ~/.hermes/hooks/<hook-name>/
+# 应包含 HOOK.yaml 和 handler.py 两个文件
+
+# 验证 HOOK.yaml 格式（必须有 name 和 events 字段）
+cat ~/.hermes/hooks/<hook-name>/HOOK.yaml
+
+# 检查 handler.py 中是否有顶层 handle 函数
+grep -n "^def handle\|^async def handle" ~/.hermes/hooks/<hook-name>/handler.py
+```
+
+**常见原因**：缺少 `HOOK.yaml` 或 `handler.py`、`HOOK.yaml` 中 `events` 字段为空或拼写错误（如写成 `event`）、`handler.py` 中没有名为 `handle` 的顶层函数（必须是模块级函数，不是类方法）。检查 `discover_and_load()` 的日志输出，搜索 `[hooks] Error loading hook` 字样。
+
+### Hook 执行报错
+
+**症状**：Hook 被加载了但运行时出错，主流程未受影响但 Hook 功能失效。
+
+**排查步骤**：
+
+```bash
+# 查看 Hook 执行错误日志
+journalctl --user -u hermes-gateway | grep "\[hooks\] Error in handler"
+
+# 查看更详细的错误堆栈
+grep -A 5 "Error in handler" ~/.hermes/logs/gateway.log | tail -30
+```
+
+**常见原因**：`handler.py` 中的代码抛出未捕获的异常（如 `ImportError`、`KeyError`、`AttributeError`）。HookRegistry 的 `emit()` 会捕获所有异常并打印日志，但不会中断主流程。检查错误信息中提到的具体异常类型和行号，修复后重启 Gateway 即可生效。
+
+### Monkey-patch 失效
+
+**症状**：i18n Hook 等 monkey-patch 类 Hook 不生效，消息未被翻译或处理。
+
+**排查步骤**：
+
+```bash
+# 检查 patch 日志（i18n Hook 会输出 patched 数量）
+journalctl --user -u hermes-gateway | grep -i "patched\|patch"
+
+# 确认平台适配器是否在 patch 之后才加载
+grep -E "adapter|platform" ~/.hermes/logs/gateway.log | head -20
+```
+
+**常见原因**：如果某个平台适配器子类自己覆盖了 `send()` 方法，那么对 `BasePlatformAdapter.send()` 的 monkey-patch 不会影响该子类。解决方案是在 `_patch_send()` 中对每个发现的子类单独 patch，而不是只 patch 基类。检查 i18n Hook 的 `handle()` 函数中 `patched_classes` 集合的大小——如果为 0，说明未发现任何子类。
+
+### 调试技巧
+
+在 Hook 开发过程中，可以利用以下方法快速定位问题：
+
+```bash
+# 方法 1：在 handler.py 中加 print() 输出
+# print() 的输出会出现在 journalctl 日志中
+# 示例：在 handle() 函数开头添加
+#   print(f"[debug-hook] event={event_type}, context keys={list(context.keys())}")
+
+# 查看输出
+journalctl --user -u hermes-gateway -f | grep debug-hook
+
+# 方法 2：使用 logging 模块（推荐用于生产）
+# import logging; logger = logging.getLogger("hooks.my-hook")
+# logger.info("...")
+
+# 方法 3：检查 Hook 是否在加载列表中
+# 在 Gateway 启动日志中搜索
+journalctl --user -u hermes-gateway | grep -i "hook"
+```
+
+修改 `handler.py` 后需要重启 Gateway 才能生效（Hook 在启动时一次性加载）。开发阶段建议使用 `hermes gateway run` 前台运行，便于实时观察日志输出。
+
+---
+
 ## 思考题
 
 1. **错误传播**：Hook 系统的设计原则是"Hook 失败不阻断主流程"。但考虑一个审计 Hook，它需要在每次消息处理后记录审计日志。如果审计 Hook 失败了，消息仍然被发送，但审计记录丢失了。这个行为是否符合预期？你会如何设计一个更健壮的审计系统？

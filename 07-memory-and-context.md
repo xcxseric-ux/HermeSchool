@@ -787,6 +787,92 @@ if focus_topic:
 
 ---
 
+## 调试指南
+
+本节列出记忆与上下文管理中最常见的问题及排查方法。
+
+### 记忆未持久化
+
+**症状**：Agent 在新会话中忘记了之前保存的信息，`MEMORY.md` 或 `USER.md` 文件内容为空或未更新。
+
+**排查步骤**：
+
+```bash
+# 检查记忆文件是否存在且有内容
+cat ~/.hermes/memories/MEMORY.md
+cat ~/.hermes/memories/USER.md
+
+# 检查目录权限（应为当前用户可读写）
+ls -la ~/.hermes/memories/
+# 如果权限不对，修复：
+chmod 644 ~/.hermes/memories/MEMORY.md
+chmod 755 ~/.hermes/memories/
+
+# 检查 memory_enabled 配置
+grep -A 5 "memory:" ~/.hermes/config.yaml
+# 确认 memory_enabled: true
+```
+
+**常见原因**：`memory_enabled` 设为 `false`（默认值）、文件权限不允许写入、磁盘空间已满。Gateway 模式下多个会话并发写入同一个 `MEMORY.md` 时，虽然有 `fcntl.flock` 文件锁保护，但如果锁文件残留（`.MEMORY.md.lock`），可能导致写入阻塞。检查是否有残留锁文件并手动清除。
+
+### 上下文压缩异常
+
+**症状**：对话过长后 Agent 行为异常、出现 `context_length_exceeded` 错误，或压缩后丢失关键信息。
+
+**排查步骤**：
+
+```bash
+# 检查压缩配置
+grep -A 5 "compression:\|context:" ~/.hermes/config.yaml
+
+# 查看压缩相关日志
+grep -i "compress\|summary\|compaction" ~/.hermes/logs/agent.log | tail -30
+
+# 确认压缩是否启用
+grep "compression.enabled\|engine" ~/.hermes/config.yaml
+# 如果 engine 为空或未设置，默认使用 compressor 引擎
+```
+
+**常见原因**：`compression.enabled` 被设为 `false`、`threshold_percent` 设置过高（如 0.95 导致压缩触发太晚）、摘要模型（auxiliary model）不可用导致摘要生成失败。失败后系统会进入 600 秒冷却期，期间不会重试。检查日志中是否有 "Summary generation was unavailable" 字样。
+
+### Prompt 注入被误拦截
+
+**症状**：上下文文件（如 `.hermes.md`、`AGENTS.md`）的内容被替换为 `[BLOCKED: ... contained potential prompt injection]`，但文件内容实际上是合法的。
+
+**排查步骤**：
+
+```bash
+# 查看被拦截的具体原因
+grep -i "BLOCKED\|injection" ~/.hermes/logs/agent.log | tail -10
+
+# 手动检查文件内容是否触发了正则规则
+# 对照 _CONTEXT_THREAT_PATTERNS 中的正则表达式排查
+```
+
+**常见原因**：`_scan_context_content()` 中的正则规则较严格，可能将包含 "ignore previous" 或 "system prompt" 等词汇的正常文档内容误判为注入攻击。例如，一份关于 prompt engineering 的教学文档可能触发 `prompt_injection` 规则。排查方法是在日志中查看具体触发的规则名称（如 `deception_hide`、`exfil_curl`），然后调整文件内容或联系维护者优化正则规则。
+
+### 系统提示词过长
+
+**症状**：系统提示词占用大量 token，导致可用上下文空间不足，压缩频繁触发。
+
+**排查步骤**：
+
+```bash
+# 检查 SOUL.md 和 AGENTS.md 大小
+wc -c ~/.hermes/SOUL.md
+wc -c .hermes.md AGENTS.md 2>/dev/null
+
+# 查看 prompt_tokens 日志（系统提示词的 token 开销）
+grep "prompt_tokens" ~/.hermes/logs/agent.log | tail -5
+
+# 检查 CONTEXT_FILE_MAX_CHARS 限制
+# 默认 20,000 字符，超出时按 70%头部 + 20%尾部截断
+```
+
+**调优方法**：精简 `SOUL.md` 中不必要的内容、减小技能目录规模（禁用不常用的技能）、检查 `AGENTS.md` 是否包含大量冗余信息。如果使用外部记忆 provider（如 Honcho），其注入的上下文也会计入系统提示词总量。使用 `/compact` 命令手动压缩可以临时缓解上下文压力。
+
+---
+
 ## 思考题
 
 1. **冻结快照 vs 实时更新**：如果 MemoryStore 在会话中途更新系统提示词而非使用冻结快照，会带来哪些问题？考虑 prefix cache、token 开销和一致性。如果使用 Anthropic Claude 的 prompt caching，每次系统提示词变更会导致多少额外成本？

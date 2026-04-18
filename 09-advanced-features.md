@@ -14,6 +14,53 @@ Hermes Agent 的基础能力（对话、工具调用、记忆管理）之上，�
 
 ### 1.1 架构概述
 
+```mermaid
+flowchart TB
+    subgraph 父Agent
+        A[接收用户任务] --> B[拆解为子任务]
+        B --> C[delegate_task]
+    end
+    
+    subgraph ThreadPoolExecutor
+        C --> D1[子Agent 1: 前端开发]
+        C --> D2[子Agent 2: 后端开发]
+        C --> D3[子Agent 3: 测试编写]
+    end
+    
+    D1 --> E[汇总结果]
+    D2 --> E
+    D3 --> E
+    
+    E --> F[父Agent 继续处理]
+    
+    style 父Agent fill:#e1f5fe
+    style ThreadPoolExecutor fill:#fff3e0
+```
+
+```mermaid
+sequenceDiagram
+    participant User as 用户
+    participant Parent as 父 Agent
+    participant Child1 as 子 Agent 1
+    participant Child2 as 子 Agent 2
+    
+    User->>Parent: 帮我开发一个番茄时钟
+    Parent->>Parent: 拆解任务
+    Parent->>Child1: 目标: 编写前端 UI
+    Parent->>Child2: 目标: 编写后端 API
+    
+    par 并行执行
+        Child1->>Child1: 使用 terminal/file 工具
+        Child1-->>Parent: 前端代码完成
+    and
+        Child2->>Child2: 使用 terminal/file 工具
+        Child2-->>Parent: 后端代码完成
+    end
+    
+    Parent->>Parent: 合并结果
+    Parent->>User: 番茄时钟开发完成
+```
+
 子 Agent 委派是 Hermes Agent 最强大的高级特性之一。它允许主 Agent 创建独立的子 Agent 实例来执行特定任务，每个子 Agent 拥有完全隔离的上下文、独立的终端会话和受限的工具集。父 Agent 的上下文中只看到委派调用的摘要结果，永远不会被子 Agent 的中间工具调用淹没。
 
 核心源码位于 `tools/delegate_tool.py`，关键设计参数：

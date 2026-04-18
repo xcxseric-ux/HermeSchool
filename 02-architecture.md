@@ -51,9 +51,214 @@ Hermes Agent 采用**三层架构**设计，从上到下依次为 CLI 层、Gate
 
 ---
 
-## 2. 三层架构详解
+## 2. 消息的完整旅程
 
-### 2.1 CLI 层 — `hermes_cli/main.py`
+以用户在飞书发送 **"帮我部署 todo-app"** 为例，追踪一条消息从接收到响应的全过程。
+
+```mermaid
+sequenceDiagram
+    participant U as 用户(飞书)
+    participant FA as FeishuAdapter
+    participant GR as GatewayRunner
+    participant HR as HookRegistry
+    participant AG as AIAgent
+    participant PB as PromptBuilder
+    participant LLM as LLM API
+    participant TF as handle_function_call
+    participant TE as TerminalTool
+    participant SS as SessionStore
+
+    U->>FA: WebSocket 事件到达
+    FA->>FA: _on_message_event() 解析为 MessageEvent
+    FA->>GR: callback(MessageEvent)
+    GR->>GR: _handle_message() 查找/创建 SessionContext
+    GR->>HR: emit("agent:start", context)
+    GR->>AG: _run_agent(message, context_prompt, history)
+    AG->>AG: __init__() 加载工具、记忆、技能
+    AG->>PB: build_context_files_prompt() + build_skills_system_prompt()
+    PB-->>AG: 完整 system_prompt
+    AG->>LLM: messages → chat_completions API
+    LLM-->>AG: tool_calls=[terminal_tool("git clone ...")]
+    AG->>TF: handle_function_call("terminal", args)
+    TF->>TE: TerminalTool 在 local/docker 后端执行
+    TE-->>TF: 命令输出
+    TF-->>AG: 工具结果字符串
+    AG->>LLM: messages + tool_result 再次调用
+    LLM-->>AG: 纯文本响应 "已完成部署..."
+    AG-->>GR: agent_result
+    GR->>HR: emit("agent:end", context)
+    GR->>FA: adapter.send(chat_id, response)
+    FA->>U: 飞书消息卡片
+    GR->>SS: session_store._save() 持久化对话
+```
+
+### 步骤详解
+
+#### ① 飞书收到消息
+
+- **源文件**: `gateway/platforms/feishu.py` `_on_message_event()` (第 1744 行)
+- **关键代码**:
+  ```python
+  # feishu.py 第 1744-1760 行
+  def _on_message_event(self, data: Any) -> None:
+      """Normalize Feishu inbound events into MessageEvent."""
+      # 解析飞书事件数据，提取 text/mention/文件 等字段
+      event = MessageEvent(platform=Platform.FEISHU, ...)
+  ```
+- **调试提示**: 如果消息无响应，首先检查 WebSocket 连接是否存活（日志中搜索 `[Feishu] Dropping inbound message`），以及 App 权限是否包含 `im:message:receive_v1`。
+
+#### ② Gateway 路由
+
+- **源文件**: `gateway/run.py` `_handle_message()` (第 2313 行)
+- **关键代码**:
+  ```python
+  # run.py 第 2313 行
+  async def _handle_message(self, event: MessageEvent) -> Optional[str]:
+      # 根据 chat_id 查找已有 SessionEntry，或创建新会话
+      source = SessionSource(platform=event.platform, chat_id=event.chat_id, ...)
+  ```
+- **调试提示**: 会话未正确关联时，检查 `SessionResetPolicy` 是否过早重置了会话，或 `chat_id` 提取逻辑是否被飞书的事件格式变化破坏。
+
+#### ③ Hook 触发 (agent:start)
+
+- **源文件**: `gateway/hooks.py` `HookRegistry.emit()` (第 138 行) + `gateway/run.py` (第 3487 行)
+- **关键代码**:
+  ```python
+  # run.py 第 3487 行
+  await self.hooks.emit("agent:start", {
+      "platform": source.platform.value,
+      "user_id": source.user_id,
+      "session_id": session_entry.session_id,
+      "message": message_text[:500],
+  })
+  ```
+- **调试提示**: Hook 抛出的异常不会中断主流程（emit 内部 try/except），但会打印日志。如果某个 Hook 的副作用（如通知）未触发，检查 `[hooks] Error loading hook` 日志。
+
+#### ④ Agent 初始化
+
+- **源文件**: `run_agent.py` `AIAgent.__init__()` (第 516 行起)
+- **关键代码**:
+  ```python
+  # run_agent.py 第 976-1003 行 — 工具加载
+  self._tool_defs, self._tool_callables = get_tool_definitions(...)
+  # 第 1089-1112 行 — 记忆初始化
+  self.memory_manager = MemoryManager(...)
+  ```
+- **调试提示**: 初始化耗时过长通常是因为工具探测（如检查 Docker 是否可用）。如果某个工具加载失败，Agent 仍会继续启动，但该工具不可用。
+
+#### ⑤ 系统提示词构建
+
+- **源文件**: `agent/prompt_builder.py` `build_context_files_prompt()` (第 948 行)、`build_skills_system_prompt()` (第 533 行)
+- **关键代码**:
+  ```python
+  # prompt_builder.py 第 948-960 行
+  def build_context_files_prompt(cwd=None, skip_soul=False):
+      """加载 SOUL.md → CLAUDE.md → .cursorrules 等上下文文件"""
+      # 按 priority 顺序查找，首个匹配即返回
+  ```
+- **调试提示**: 如果 Agent 行为不符合预期（如缺少技能描述），在 verbose 模式下检查 system_prompt 的实际内容，确认上下文文件是否被正确发现和加载。
+
+#### ⑥ 第一次 LLM 调用
+
+- **源文件**: `run_agent.py` `run_conversation()` 内部（第 7506 行起）
+- **关键代码**:
+  ```python
+  # run_agent.py — 构建请求并发送到 LLM API
+  response = self.client.chat.completions.create(
+      model=self.model,
+      messages=messages,
+      tools=tool_definitions,
+      ...
+  )
+  ```
+- **调试提示**: 调用超时或 429 限速时，Agent 会自动重试并可能切换到 Fallback Provider。检查日志中 `Rate limited` 或 `ConnectionError` 关键字。
+
+#### ⑦ LLM 返回 tool_calls
+
+- **源文件**: `run_agent.py` `run_conversation()` 主循环中解析响应
+- **关键代码**:
+  ```python
+  # LLM 返回格式示例：
+  # tool_calls=[{"function": {"name": "terminal", "arguments": '{"command":"git clone ..."}'}}]
+  ```
+- **调试提示**: 如果模型返回了不存在的工具名，`handle_function_call` 会返回错误信息并被注入 messages，LLM 通常会自行修正。
+
+#### ⑧ 工具执行
+
+- **源文件**: `model_tools.py` `handle_function_call()` (第 459 行)
+- **关键代码**:
+  ```python
+  # model_tools.py 第 459-548 行
+  def handle_function_call(function_name, function_args, ...):
+      # 路由到对应的工具函数
+      # terminal_tool → TerminalTool(backend="local"|"docker")
+  ```
+- **调试提示**: 命令执行失败时，工具返回值包含完整 stderr。如果命令被安全策略拦截，检查 `security` 配置中的命令白名单。
+
+#### ⑨ 结果注入
+
+- **源文件**: `run_agent.py` `run_conversation()` 主循环
+- **关键代码**:
+  ```python
+  # 将工具输出追加到 messages 并再次调用 LLM
+  messages.append({"role": "tool", "content": tool_output, "tool_call_id": ...})
+  ```
+- **调试提示**: 工具输出过长时会被截断（由 `log_prefix_chars` 控制）。如果 LLM 似乎"忘记"了工具结果，检查上下文压缩是否过于激进。
+
+#### ⑩ 迭代循环
+
+- **源文件**: `run_agent.py` `IterationBudget` (第 170 行)
+- **关键代码**:
+  ```python
+  # run_agent.py 第 170-212 行
+  class IterationBudget:
+      def consume(self) -> bool:
+          """消耗一次迭代，耗尽返回 False"""
+  ```
+- **调试提示**: 预算耗尽时 Agent 会收到一条警告提示并获得最后一次机会总结。如果任务未完成就停止了，考虑增大 `agent.max_turns` 配置。
+
+#### ⑪ Hook 触发 (agent:end)
+
+- **源文件**: `gateway/run.py` (第 3576 行)
+- **关键代码**:
+  ```python
+  # run.py 第 3576 行
+  await self.hooks.emit("agent:end", {
+      **hook_ctx,
+      "response": (response or "")[:500],
+  })
+  ```
+- **调试提示**: agent:end Hook 可用于记录日志或触发后续通知。如果 Hook 未执行，确认 Agent 不是因异常崩溃退出（异常路径可能跳过此 emit）。
+
+#### ⑫ 响应发送
+
+- **源文件**: `gateway/platforms/feishu.py` `FeishuAdapter.send()` (第 1327 行)
+- **关键代码**:
+  ```python
+  # feishu.py 第 1327 行
+  async def send(self, chat_id: str, content: str, ...):
+      # 如果内容超长则分段发送
+      # 支持 Markdown → 飞书消息卡片渲染
+  ```
+- **调试提示**: 飞书有单条消息 8000 字符限制（`MAX_MESSAGE_LENGTH`），超长内容会自动拆分。如果消息未到达用户，检查 Bot 是否被移出群聊或被管理员禁用。
+
+#### ⑬ 会话持久化
+
+- **源文件**: `gateway/session.py` `SessionStore._save()` + `gateway/run.py` 中多处调用
+- **关键代码**:
+  ```python
+  # run.py — 会话状态保存
+  session_entry.session_id = agent.session_id
+  self.session_store._save()
+  # session_store.rewrite_transcript() 保存完整对话历史
+  ```
+- **调试提示**: 会话数据保存在 `~/.hermes/sessions/` 目录下。如果 Gateway 重启后会话丢失，确认 SQLite 后端是否正常初始化（降级到 JSONL 时功能不变但性能下降）。
+
+---
+
+## 3. 三层架构详解
+
+### 3.1 CLI 层 — `hermes_cli/main.py`
 
 CLI 层是 Hermes Agent 与用户交互的前端，入口函数在 `hermes_cli/main.py`。该文件的执行流程遵循严格顺序：
 
@@ -98,7 +303,7 @@ CLI 支持以下主要子命令：
 | `hermes sessions browse` | 会话浏览器 | curses TUI |
 | `hermes cron` | 定时任务管理 | `cron/` 模块 |
 
-### 2.2 Gateway 层 — `gateway/run.py`
+### 3.2 Gateway 层 — `gateway/run.py`
 
 Gateway 层是 Hermes Agent 作为服务运行时的核心，负责管理多平台消息接入和路由。
 
@@ -162,7 +367,7 @@ if _config_path.exists():
 - 优雅关闭（`_shutdown_event`）
 - 热重启（`_restart_requested` 标志）
 
-### 2.3 Agent 层 — `run_agent.py`
+### 3.3 Agent 层 — `run_agent.py`
 
 Agent 层是 Hermes Agent 的引擎，核心类是 `AIAgent`。
 
@@ -183,9 +388,9 @@ Agent 层是 Hermes Agent 的引擎，核心类是 `AIAgent`。
 
 ---
 
-## 3. AIAgent 核心循环
+## 4. AIAgent 核心循环
 
-### 3.1 run_conversation() 流程
+### 4.1 run_conversation() 流程
 
 `run_conversation()` 是 `AIAgent` 的核心方法（第 7506 行），每次用户发送消息时调用。其完整流程如下：
 
@@ -238,7 +443,7 @@ Agent 层是 Hermes Agent 的引擎，核心类是 `AIAgent`。
     └── 返回最终结果
 ```
 
-### 3.2 IterationBudget 迭代预算
+### 4.2 IterationBudget 迭代预算
 
 `IterationBudget`（第 170 行）是控制 Agent 行为的关键机制，防止无限循环：
 
@@ -274,7 +479,7 @@ class IterationBudget:
 3. **退款机制**：`execute_code` 的迭代可以退款，不计入预算消耗
 4. **优雅耗尽**：预算耗尽时不会硬中断，而是注入一条提示消息，给模型最后一次机会总结
 
-### 3.3 工具调用循环的并行优化
+### 4.3 工具调用循环的并行优化
 
 在主循环中，当模型返回多个 tool_calls 时，Hermes Agent 会判断是否可以并行执行：
 
@@ -298,9 +503,9 @@ _PARALLEL_SAFE_TOOLS = frozenset({
 
 ---
 
-## 4. Provider 路由机制
+## 5. Provider 路由机制
 
-### 4.1 三种 API 模式
+### 5.1 三种 API 模式
 
 Hermes Agent 支持三种 LLM API 模式，在 `AIAgent.__init__` 中自动检测：
 
@@ -324,7 +529,7 @@ else:
 | `codex_responses` | OpenAI Responses API (`/v1/responses`) | GPT-5.x、Direct OpenAI |
 | `anthropic_messages` | Anthropic Messages API | 原生 Claude 接口 |
 
-### 4.2 Provider 检测链
+### 5.2 Provider 检测链
 
 Provider 的自动检测遵循以下优先级：
 
@@ -348,7 +553,7 @@ if self.api_mode == "chat_completions" and (
     self.api_mode = "codex_responses"
 ```
 
-### 4.3 Fallback 机制
+### 5.3 Fallback 机制
 
 当主 Provider 不可用时（限速、过载、连接失败），Hermes Agent 会自动切换到备用 Provider：
 
@@ -365,7 +570,7 @@ elif isinstance(fallback_model, dict):
 
 Fallback 链支持列表形式，可以配置多个备用 Provider，按顺序尝试。在 `run_conversation()` 开始时会尝试恢复到主 Provider（`_restore_primary_runtime()`），给首选模型一次新的机会。
 
-### 4.4 Prompt Caching 优化
+### 5.4 Prompt Caching 优化
 
 对于 Anthropic Claude 模型（通过 OpenRouter 或原生 API），Hermes Agent 自动启用 Prompt Caching：
 
@@ -381,9 +586,9 @@ Prompt Caching 可以将多轮对话的输入成本降低约 75%，通过缓存�
 
 ---
 
-## 5. 配置系统
+## 6. 配置系统
 
-### 5.1 配置文件层次
+### 6.1 配置文件层次
 
 Hermes Agent 的配置系统采用分层设计：
 
@@ -402,7 +607,7 @@ Hermes Agent 的配置系统采用分层设计：
 └─────────────────────────────┘
 ```
 
-### 5.2 config.yaml 结构
+### 6.2 config.yaml 结构
 
 `hermes_cli/config.py` 负责 config.yaml 的加载和管理。主要配置节：
 
@@ -453,7 +658,7 @@ security:
 timezone: Asia/Shanghai
 ```
 
-### 5.3 环境变量展开
+### 6.3 环境变量展开
 
 config.yaml 支持 `${ENV_VAR}` 语法引用环境变量：
 
@@ -464,7 +669,7 @@ config.yaml 支持 `${ENV_VAR}` 语法引用环境变量：
 
 在 Gateway 启动时，config.yaml 的值会被桥接到环境变量（`gateway/run.py` 第 89-207 行），实现统一的 `os.getenv()` 访问。
 
-### 5.4 Profile 系统
+### 6.4 Profile 系统
 
 Profile 允许用户维护多套独立配置。每个 Profile 有自己的 `~/.hermes-<profile>/` 目录：
 
@@ -484,9 +689,9 @@ Profile 切换通过 `_apply_profile_override()`（`hermes_cli/main.py` 第 83 �
 
 ---
 
-## 6. 会话管理
+## 7. 会话管理
 
-### 6.1 SessionStore
+### 7.1 SessionStore
 
 `SessionStore`（`gateway/session.py` 第 495 行）管理所有 Gateway 会话的持久化：
 
@@ -505,7 +710,7 @@ class SessionStore:
 - **SQLite**（`hermes_state.SessionDB`）：主要的会话元数据和消息存储
 - **JSONL 文件**：SQLite 不可用时的降级方案
 
-### 6.2 SessionSource 与 SessionContext
+### 7.2 SessionSource 与 SessionContext
 
 `SessionSource`（第 67 行）描述消息的来源信息：
 
@@ -536,7 +741,7 @@ class SessionContext:
 
 这些数据结构用于构建动态系统提示（`build_session_context_prompt()`，第 187 行），让 Agent 知道自己正在哪个平台、与谁对话、有哪些可用通道。
 
-### 6.3 PII 脱敏
+### 7.3 PII 脱敏
 
 对于 WhatsApp、Signal、Telegram 等平台，用户 ID 可能包含敏感的个人信息（如手机号）。Hermes Agent 实现了 PII 脱敏机制：
 
@@ -555,7 +760,7 @@ def _hash_sender_id(value: str) -> str:
 - Discord 排除在外（因为需要真实 ID 来 @mention 用户）
 - 路由仍使用原始值，脱敏仅影响发送给 LLM 的系统提示
 
-### 6.4 会话重置策略
+### 7.4 会话重置策略
 
 `GatewayRunner` 会根据配置的重置策略（`SessionResetPolicy`）决定何时创建新会话：
 
@@ -565,7 +770,7 @@ def _hash_sender_id(value: str) -> str:
 
 当有活跃的后台进程时（通过 `has_active_processes_fn` 检查），会话不会被重置，以避免丢失正在运行的任务状态。
 
-### 6.5 Agent 缓存与 Prompt Caching
+### 7.5 Agent 缓存与 Prompt Caching
 
 Gateway 模式下，如果每条消息都创建新的 `AIAgent` 实例，会导致系统提示完全重建，破坏 Anthropic 的 Prompt Caching。为了优化这一点：
 
@@ -577,6 +782,91 @@ self._agent_cache_lock = _threading.Lock()
 ```
 
 缓存的键是 `session_key`，值包含 AIAgent 实例和配置签名。当配置发生变化时（如用户切换模型），缓存失效并重建。
+
+---
+
+## 调试指南
+
+本节列出核心架构层面最常遇到的问题及排查方法。
+
+### Agent 无响应
+
+**症状**：用户发送消息后长时间没有回复，Gateway 日志无新条目。
+
+**排查步骤**：
+
+```bash
+# 查看 Gateway 最近 50 条日志
+journalctl --user -u hermes-gateway -n 50
+
+# 过滤错误级别日志
+journalctl --user -u hermes-gateway -p err --since "10 minutes ago"
+
+# 检查进程是否存活
+systemctl --user status hermes-gateway
+```
+
+**常见原因**：LLM API 请求挂起（网络不通）、`IterationBudget` 已耗尽、审批队列阻塞。先确认进程状态，再看日志中最后一条活动的 `agent:step` 时间戳。
+
+### Provider 连接失败
+
+**症状**：日志中出现 `ConnectionError`、`401 Unauthorized` 或 `404 Not Found`。
+
+**排查步骤**：
+
+```bash
+# 检查 API Key 是否配置且有效
+grep -E "API_KEY|api_key" ~/.hermes/.env
+
+# 测试网络连通性（以 OpenAI 为例）
+curl -s -o /dev/null -w "%{http_code}" \
+     -H "Authorization: Bearer $OPENAI_API_KEY" \
+     https://api.openai.com/v1/models
+# 期望输出：200
+
+# 检查 config.yaml 中的 base_url 配置
+grep -A 3 "model:" ~/.hermes/config.yaml
+```
+
+**常见原因**：`base_url` 拼写错误、API Key 过期、代理/防火墙阻断、IPv6 连接问题（可设置 `network.force_ipv4: true`）。使用 `hermes doctor` 可自动检测部分问题。
+
+### IterationBudget 耗尽
+
+**症状**：Agent 在多轮工具调用后突然停止，日志中出现 "iteration budget exhausted" 或类似提示。
+
+**排查步骤**：
+
+```bash
+# 查看当前 max_turns 配置
+grep -A 2 "agent:" ~/.hermes/config.yaml
+# 或
+grep "max_turns" ~/.hermes/config.yaml
+
+# 搜索迭代日志（观察 "iteration X/90" 模式）
+grep -E "iteration|budget|consume" ~/.hermes/logs/agent.log | tail -20
+```
+
+**调优方法**：在 `config.yaml` 的 `agent.max_turns` 中增大上限（默认 90）。如果是子 Agent 频繁耗尽预算，检查 `delegation.max_iterations`（默认 50）。同时审视 Agent 是否存在重复调用同一工具的死循环倾向。
+
+### 配置桥接问题
+
+**症状**：`config.yaml` 中的值没有生效，行为不符合预期。
+
+**排查步骤**：
+
+```bash
+# 确认配置优先级：.env > config.yaml > 代码默认值
+# 检查 .env 中是否覆盖了 config.yaml 的值
+diff <(grep -E "^[A-Z_]+=" ~/.hermes/.env) <(echo "")
+
+# 查看 Gateway 启动日志中的桥接信息
+journalctl --user -u hermes-gateway | grep -i "bridge\|config\|override"
+
+# 使用 hermes doctor 检查配置冲突
+hermes doctor
+```
+
+**常见原因**：`.env` 文件中的值优先级高于 `config.yaml`，如果两边都设置了同一配置项（如 `HERMES_MODEL`），`.env` 的值会覆盖 `config.yaml`。确保没有拼写错误或多余的空格。修改 `config.yaml` 后需要重启 Gateway（或等待新会话生效）。
 
 ---
 

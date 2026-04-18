@@ -315,6 +315,45 @@ def _transform_sudo_command(command):
 
 ## 4. 工具调度流程
 
+```mermaid
+sequenceDiagram
+    participant LLM as LLM API
+    participant Agent as AIAgent
+    participant MT as model_tools
+    participant Registry as ToolRegistry
+    participant Tool as 工具 Handler
+
+    LLM->>Agent: 返回 tool_calls [{name, arguments}]
+    Agent->>Agent: IterationBudget.consume()
+    Agent->>MT: handle_function_call(name, args)
+    MT->>Registry: dispatch(name, args)
+    Registry->>Tool: handler(**args)
+    Tool-->>Registry: 执行结果
+    Registry-->>MT: 返回结果
+    MT-->>Agent: 格式化结果
+    Agent->>Agent: 追加到 messages
+    Agent->>LLM: 再次调用（含工具结果）
+```
+
+```mermaid
+sequenceDiagram
+    participant LLM as LLM API
+    participant Agent as AIAgent
+    participant T1 as 工具1 (read_file)
+    participant T2 as 工具2 (web_search)
+
+    LLM->>Agent: 返回 2 个 tool_calls
+    Agent->>Agent: _should_parallelize_tool_batch() = true
+    par 并行执行
+        Agent->>T1: read_file(path)
+        T1-->>Agent: 文件内容
+    and
+        Agent->>T2: web_search(query)
+        T2-->>Agent: 搜索结果
+    end
+    Agent->>LLM: 再次调用（含两个工具结果）
+```
+
 ### 4.1 handle_function_call() 路由
 
 `handle_function_call()`（`model_tools.py` 第 459 行）是所有工具调用的统一入口：
@@ -743,6 +782,83 @@ except Exception as e:
 ```
 
 插件注册的工具同样通过标准的 toolset 过滤机制管理，不需要任何特殊处理。
+
+---
+
+## 调试指南
+
+本节列出工具系统中最常见的故障及其排查方法。
+
+### 工具注册失败
+
+**症状**：工具在 `hermes status` 中不显示，或调用时返回 `"Unknown tool"` 错误。
+
+**排查步骤**：
+
+```bash
+# 检查工具是否被 discover（查看启动日志中的 warning）
+journalctl --user -u hermes-gateway | grep -i "could not import tool"
+
+# 确认工具模块在 _discover_tools() 列表中
+grep "tools\." model_tools.py | head -30
+
+# 检查 registry.register() 是否被调用（在工具文件末尾搜索）
+grep -n "registry.register" tools/<tool_name>.py
+```
+
+**常见原因**：工具文件未加入 `model_tools.py` 的 `_discover_tools()` 列表、模块导入时抛出异常（如缺少依赖包）、`registry.register()` 调用在条件分支中未被执行。检查 import chain 是否存在循环依赖。
+
+### 工具执行超时
+
+**症状**：工具调用长时间无返回，最终超时失败。
+
+**排查步骤**：
+
+```bash
+# 检查终端工具超时配置
+grep -E "TERMINAL_TIMEOUT|FOREGROUND_MAX_TIMEOUT" ~/.hermes/.env
+grep -E "timeout" ~/.hermes/config.yaml
+
+# 查看超时相关日志
+grep -i "timeout\|timed?out" ~/.hermes/logs/agent.log | tail -20
+```
+
+**调优方法**：前台命令默认超时 600 秒（`FOREGROUND_MAX_TIMEOUT`），可通过环境变量 `TERMINAL_MAX_FOREGROUND_TIMEOUT` 调整。后台命令不受此限制。如果工具本身需要长时间运行，考虑使用后台执行模式或增大 `terminal.timeout` 配置值。
+
+### 工具结果被截断
+
+**症状**：工具返回的内容不完整，日志中出现 "truncated" 或 "max_result_size" 字样。
+
+**排查步骤**：
+
+```bash
+# 检查 max_result_size_chars 配置
+grep -n "max_result_size_chars" tools/<tool_name>.py
+
+# 检查文件读取限制
+grep -n "file_read_max_chars\|max_chars" tools/file_tools.py
+
+# 查看截断日志
+grep -i "truncat" ~/.hermes/logs/agent.log | tail -10
+```
+
+**调优方法**：每个工具注册时可指定 `max_result_size_chars`（如 terminal 工具默认 100,000 字符）。`read_file` 工具有独立的行数/字符数限制。如果截断影响了 Agent 判断，可在工具注册时增大限制值，或引导 Agent 使用分页读取策略。
+
+### 异步桥接错误
+
+**症状**：日志中出现 `"Event loop is closed"`、`"RuntimeError: This event loop is already running"` 等错误。
+
+**排查步骤**：
+
+```bash
+# 搜索事件循环相关错误
+grep -E "event loop|RuntimeError|_run_async" ~/.hermes/logs/agent.log | tail -20
+
+# 检查是否在 Gateway 模式下运行（Gateway 有运行中的事件循环）
+hermes status | grep -i gateway
+```
+
+**常见原因**：`_run_async()` 在三种场景下使用不同的策略（见第 4.3 节）。Gateway 模式下已有运行中的事件循环，此时桥接会新建线程执行 `asyncio.run()`。如果自定义工具中直接调用 `asyncio.get_event_loop().run_until_complete()` 而非通过 `_run_async()` 桥接，会触发此错误。确保异步工具通过 `registry.register(is_async=True)` 注册，让 `dispatch()` 自动处理桥接。
 
 ---
 

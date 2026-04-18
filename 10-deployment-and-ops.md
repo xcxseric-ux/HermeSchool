@@ -736,6 +736,111 @@ Profile 的实际目录位于 `~/.hermes/profiles/<name>/`，切换 Profile 只�
 
 ---
 
+## 调试指南
+
+本节列出部署与运维中最关键的故障排查方法。
+
+### Gateway 启动失败
+
+**症状**：`hermes gateway run` 执行后进程立即退出，或 `systemctl --user status hermes-gateway` 显示 `failed`。
+
+**排查步骤**：
+
+```bash
+# 查看服务状态和退出码
+systemctl --user status hermes-gateway
+# 关注 Active 字段和 Exit Code
+
+# 查看启动失败日志
+journalctl --user -u hermes-gateway -n 100 --no-pager
+
+# 检查端口占用（常见原因：5000 端口已被占用）
+ss -tlnp | grep 5000
+# 或
+lsof -i :5000
+
+# 检查配置文件语法
+python3 -c "import yaml; yaml.safe_load(open('/root/.hermes/config.yaml'))"
+```
+
+**常见原因**：端口 5000 被其他进程占用（如 Flask 开发服务器）、`config.yaml` 语法错误（YAML 缩进问题）、缺少必要的 API Key、Python 依赖未安装完整。对于端口冲突，可使用 `HERMES_PORT=5001 hermes gateway run` 临时切换端口。
+
+### 飞书连接断开
+
+**症状**：飞书平台不再接收和响应消息，Gateway 日志中出现 WebSocket 连接错误。
+
+**排查步骤**：
+
+```bash
+# 检查飞书配置
+grep -E "FEISHU_APP_ID|FEISHU_APP_SECRET" ~/.hermes/.env
+
+# 测试网络连通性（飞书 API 端点）
+curl -s -o /dev/null -w "%{http_code}" https://open.feishu.cn/open-apis/bot/v2/hook/
+
+# 查看 WebSocket 重连日志
+grep -i "feishu\|websocket\|reconnect" ~/.hermes/logs/gateway.log | tail -30
+
+# 检查 Gateway 进程是否存活
+ps aux | grep hermes
+```
+
+**常见原因**：`FEISHU_APP_ID` 或 `FEISHU_APP_SECRET` 配置错误或过期、网络防火墙阻断了 WebSocket 长连接、飞书应用权限未正确配置。Gateway 的平台适配器支持自动重连，但如果凭证无效，重连会反复失败。确认飞书开放平台后台的应用状态是否正常。
+
+### 服务异常退出
+
+**症状**：Gateway 进程突然消失，没有正常的关闭日志。
+
+**排查步骤**：
+
+```bash
+# 检查 OOM killer 日志（最常见原因）
+dmesg | grep -i "oom\|killed process" | tail -10
+# 或
+journalctl -k | grep -i "oom" | tail -10
+
+# 检查 coredump
+ls -la /var/lib/apport/coredump/ 2>/dev/null
+ulimit -c  # 检查 core dump 是否启用
+
+# 查看 systemd 服务退出详情
+systemctl --user status hermes-gateway
+# 关注 Exit Code：
+#   137 = SIGKILL（通常为 OOM killer）
+#   139 = SIGSEGV（段错误）
+#   1   = 应用层错误
+
+# 检查系统内存使用历史
+sar -r 2>/dev/null | tail -20  # 需要 sysstat 包
+```
+
+**常见原因**：OOM killer 终止（上下文过大的会话消耗过多内存）、段错误（Python C 扩展崩溃）、systemd 因 `MemoryMax=4G` 限制杀掉进程。解决方案包括增大 `MemoryMax` 限制、降低 `agent.max_turns`、配置更积极的压缩阈值。如果频繁 OOM，考虑拆分为多个 Profile 分散负载。
+
+### 更新后异常
+
+**症状**：执行 `git pull` 和 `pip install` 更新后，Gateway 启动报错或功能异常。
+
+**排查步骤**：
+
+```bash
+# 检查是否有未提交的本地更改（可能导致合并冲突）
+cd /opt/hermes-agent
+git status
+
+# 查看更新内容
+git log --oneline -10
+
+# 检查依赖冲突
+pip check 2>&1 | head -20
+
+# 查看具体错误日志
+journalctl --user -u hermes-gateway --since "5 minutes ago"
+```
+
+**常见原因**：本地有未提交的修改导致 `git pull` 合并冲突、新版本引入了不兼容的配置格式变更、`pip install` 依赖冲突（如两个包要求不同版本的同一依赖）。更新前应先 `git stash` 保存本地更改，更新后用 `git stash pop` 恢复。如果依赖冲突严重，尝试 `uv pip install -e ".[all]" --force-reinstall`。更新后务必检查 `CHANGELOG` 了解破坏性变更。
+
+---
+
 ## 思考题
 
 1. **Systemd 用户服务 vs 系统服务**：为什么推荐使用 Systemd 用户服务（`systemctl --user`）而非系统级服务（`systemctl`）？考虑权限隔离（用户服务以当前用户身份运行，可以访问用户文件）、文件访问（`.hermes/` 目录的所有权和权限）和用户注销后的行为（linger 机制）。
